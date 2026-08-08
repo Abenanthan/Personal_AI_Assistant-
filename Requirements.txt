@@ -1,4 +1,8 @@
-requests==2.32.3
-customtkinter==5.2.2
-pillow==10.4.0
+customtkinter
 ollama
+requests
+dateparser
+apscheduler
+plyer
+deep-translator
+indic-transliteration
