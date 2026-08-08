@@ -1,6 +1,12 @@
+"""
+Personal Assistant — Brain
+Wraps the local Ollama model with conversation history and a persona system prompt.
+"""
+
 import requests
 import json
-from Config import Config
+from config import Config
+
 
 class OllamaBrain:
     def __init__(self):
@@ -31,13 +37,13 @@ class OllamaBrain:
     def generate_response(self, user_message: str):
         """Sends the conversation to Ollama and yields the response in chunks."""
         self.chat_history.append({"role": "user", "content": user_message})
-        
+
         payload = {
             "model": self.model,
             "messages": self.chat_history,
             "stream": True
         }
-        
+
         full_response = ""
         try:
             with requests.post(self.api_url, json=payload, stream=True, timeout=(10, 120)) as response:
@@ -49,10 +55,10 @@ class OllamaBrain:
                             content_piece = chunk["message"]["content"]
                             full_response += content_piece
                             yield content_piece
-                            
+
             # Once complete, append assistant's full reply to history
             self.chat_history.append({"role": "assistant", "content": full_response})
-            
+
         except requests.RequestException as e:
             error_msg = f"\n[Error connecting to Ollama: {e}]\nPlease ensure 'ollama serve' is running."
             yield error_msg
