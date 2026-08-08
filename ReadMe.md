@@ -1,41 +1,65 @@
-# Personal AI Assistant - Phase A
+# Personal Assistant — Phase A
 
-A text-based desktop Personal AI Assistant powered by a modern UI (`customtkinter`) and a local Ollama LLM backend (`Brain`).
+A real desktop chat window (CustomTkinter) talking to a free local LLM (Ollama),
+with a bilingual (Tamil/English) friend persona. No voice yet — typed chat only.
+Phase B adds real-time speech input, Phase C adds voice output.
 
-## Features
-- **Sleek Desktop UI**: Built with a sleek dark theme and responsive chat bubbles.
-- **Local AI Backend**: Integrates securely with local instances of Ollama (`llama3.1`, `qwen2`).
-- **Real-time Streaming**: Model responses stream token-by-token directly into the UI.
-- **System Commands**: Built-in task manager for simple utilities (e.g., `/time`, `/sysinfo`).
+## Setup
 
-## Setup Instructions
-
-1. **Prerequisites**: Ensure you have [Ollama](https://ollama.com/) installed and running locally. Pull your desired models:
+1. Install [Ollama](https://ollama.com) (free desktop app, separate from pip).
+2. Pull a model:
    ```bash
    ollama pull llama3.1
-   ollama pull qwen2:0.5b
    ```
-
-2. **Virtual Environment**: Create and activate a python virtual environment:
+3. Create a virtual environment and install Python dependencies:
    ```bash
-   python -m venv venv
-   # On Windows
-   .\venv\Scripts\activate
+   python3 -m venv venv
+   source venv/bin/activate      # Windows: venv\Scripts\activate
+   pip install -r requirements.txt
    ```
-
-3. **Install Dependencies**:
+4. Run it:
    ```bash
-   pip install -r Requirements.txt
+   python main.py
    ```
 
-4. **Start the Assistant**:
-   ```bash
-   python Main.py
-   ```
+A chat window opens. Type in Tamil, English, or a mix — the assistant should follow along naturally.
 
-## Troubleshooting
-- **🔴 Offline Status**: Make sure Ollama is running. You can start it manually with `ollama serve` in a separate terminal.
-- **Missing Models**: If a selected model doesn't work, ensure you've pulled it with `ollama pull <model_name>`.
+## Try it out
 
----
-*Developed for Phase A - Text Only (No Voice)*
+- "hi, how are you" — casual English reply
+- "epdi irukka?" or Tamil script — should reply in Tamil
+- "open my mail" — should actually open Gmail in your browser
+- "remind me to drink water in 20 minutes" — currently a stub reply; full reminders land in Phase D
+
+## How the action system works
+
+The LLM is told (in `config.py`'s `SYSTEM_PROMPT`) that it can tag a reply with something like:
+```
+[ACTION: open_mail]
+[ACTION: open_file path="C:/Users/you/notes.txt"]
+[ACTION: set_reminder text="drink water" time="in 20 minutes"]
+```
+`brain.py` strips these tags out of the spoken/displayed text and hands them to `tasks.py`,
+which actually performs them. This means adding a new capability later is just:
+1. Mention it in the system prompt so the LLM knows it can request it.
+2. Add a branch for it in `tasks.py`.
+
+## File overview
+
+| File | Purpose |
+|---|---|
+| `config.py` | Model choice, assistant name, personality system prompt |
+| `brain.py` | Talks to Ollama, keeps conversation history, extracts action tags |
+| `tasks.py` | Executes actions (open mail, open file; reminders stubbed) |
+| `ui.py` | CustomTkinter chat window |
+| `main.py` | Entry point |
+
+## Rename it
+
+Change `ASSISTANT_NAME` in `config.py` — the window title and its self-introduction both update automatically.
+
+## What's next
+
+- **Phase B**: swap typed input for real-time voice using VAD (`webrtcvad`/`silero-vad`) + `faster-whisper`.
+- **Phase C**: add spoken replies via `edge-tts`/`pyttsx3`, with a voice picker in a settings panel.
+- **Phase D**: real reminders (SQLite + APScheduler) replacing today's stub, plus a reminders panel in the UI.
