@@ -1,64 +1,66 @@
 """
 Personal Assistant — Brain
-Wraps the local Ollama model with conversation history and a persona system prompt.
+Wraps a local Ollama model with conversation history and a persona system prompt.
+Also parses out [ACTION: ...] tags so the task layer can act on them.
+
+Language note: The previous pipeline tried to detect Tamil/Tanglish and translate
+in/out via the LLM, but small local models cannot reliably follow the strict
+format required (LANG:/ENGLISH: blocks), producing mixed Tamil+English garbage.
+The approach is removed. The model receives the user's raw text; if the model
+itself understands Tamil or Tanglish it can respond naturally, but we no longer
+force extra round-trips that break output quality.
 """
 
-import requests
-import json
-from config import Config
+import re
+
+import ollama
+
+from config import SYSTEM_PROMPT
+
+ACTION_PATTERN = re.compile(r"\[ACTION:\s*(\w+)(.*?)\]", re.IGNORECASE)
+ACTION_ARG_PATTERN = re.compile(r'(\w+)="([^"]*)"')
 
 
-class OllamaBrain:
-    def __init__(self):
-        self.api_url = Config.OLLAMA_API_URL
-        self.tags_url = Config.OLLAMA_TAGS_URL
-        self.model = Config.DEFAULT_MODEL
-        self.system_prompt = Config.SYSTEM_PROMPT
-        self.chat_history = [
-            {"role": "system", "content": self.system_prompt}
-        ]
+class Brain:
+    def __init__(self, model: str):
+        self.model = model
+        self.history = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    def is_available(self) -> bool:
-        """Checks if the Ollama server is running and accessible."""
-        try:
-            response = requests.get(self.tags_url, timeout=3)
-            return response.status_code == 200
-        except requests.RequestException:
-            return False
+    def reply(self, user_text: str):
+        """Returns (spoken_text, actions). Runs on a background thread."""
+        self.history.append({"role": "user", "content": user_text})
+        response = ollama.chat(model=self.model, messages=self.history)
+        raw_reply = response["message"]["content"]
+        self.history.append({"role": "assistant", "content": raw_reply})
 
-    def change_model(self, model_name: str):
-        self.model = model_name
+        clean_text, actions = _extract_actions(raw_reply)
+        return clean_text.strip(), actions
 
-    def clear_history(self):
-        self.chat_history = [
-            {"role": "system", "content": self.system_prompt}
-        ]
+    def reset(self):
+        self.history = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    def generate_response(self, user_message: str):
-        """Sends the conversation to Ollama and yields the response in chunks."""
-        self.chat_history.append({"role": "user", "content": user_message})
 
-        payload = {
-            "model": self.model,
-            "messages": self.chat_history,
-            "stream": True
-        }
+def _extract_actions(text: str):
+    actions = []
+    for match in ACTION_PATTERN.finditer(text):
+        action_type = match.group(1).lower()
+        args_str = match.group(2)
+        args = dict(ACTION_ARG_PATTERN.findall(args_str))
+        actions.append({"type": action_type, "args": args})
 
-        full_response = ""
-        try:
-            with requests.post(self.api_url, json=payload, stream=True, timeout=(10, 120)) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if line:
-                        chunk = json.loads(line)
-                        if "message" in chunk and "content" in chunk["message"]:
-                            content_piece = chunk["message"]["content"]
-                            full_response += content_piece
-                            yield content_piece
+    clean_text = ACTION_PATTERN.sub("", text)
+    return clean_text, actions
 
-            # Once complete, append assistant's full reply to history
-            self.chat_history.append({"role": "assistant", "content": full_response})
 
-        except requests.RequestException as e:
-            error_msg = f"\n[Error connecting to Ollama: {e}]\nPlease ensure 'ollama serve' is running."
-            yield error_msg
+if __name__ == "__main__":
+    from config import OLLAMA_MODEL
+    brain = Brain(model=OLLAMA_MODEL)
+    print("Talking to the model. Type 'quit' to stop.")
+    while True:
+        user_input = input("You: ")
+        if user_input.lower() == "quit":
+            break
+        reply_text, reply_actions = brain.reply(user_input)
+        print(f"Assistant: {reply_text}")
+        if reply_actions:
+            print(f"  (actions: {reply_actions})")
