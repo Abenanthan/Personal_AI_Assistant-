@@ -5,7 +5,15 @@ A polished CustomTkinter chat window with:
   • Model picker (auto-populated from installed models)
   • Chat bubbles with timestamps
   • "Thinking…" indicator while the LLM is running
-  • LLM calls on a background thread — UI never freezes
+  • Push-to-talk mic — speak in Tamil, Tanglish or English
+  • Spoken replies, with a toggle to mute them
+  • Audio reminders that fire even when the window is minimised
+  • LLM calls, speech recognition and TTS all on background threads —
+    the UI never freezes
+
+Threading rule for this file: anything touching a widget must go through
+self.after(...), because Tk is not thread-safe and the brain, the mic and the
+reminder scheduler all run on their own threads.
 """
 
 import threading
@@ -13,11 +21,14 @@ import time
 
 import customtkinter as ctk
 
+import app_launcher
 import reminders
 import tasks
+import voice
 from brain import Brain
-from config import ASSISTANT_NAME, OLLAMA_MODEL
+from config import ASSISTANT_NAME, OLLAMA_MODEL, SPEAK_REPLIES
 from ollama_utils import ensure_ollama_running, is_ollama_running, list_models
+from translate_utils import ENGLISH, detect
 
 # ── Theme ──────────────────────────────────────────────────────────────────────
 ctk.set_appearance_mode("dark")
@@ -48,6 +59,8 @@ class ChatApp(ctk.CTk):
 
         self.brain = None
         self._thinking_widget = None
+        self._listening = False
+        voice.enabled = SPEAK_REPLIES
         reminders.on_fire = self._on_reminder_fired
 
         self._build_header()
@@ -58,6 +71,7 @@ class ChatApp(ctk.CTk):
         self._set_input_state("disabled")
         self._add_bubble("Starting up — checking Ollama…", is_user=False, dim=True)
 
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         threading.Thread(target=self._startup, daemon=True).start()
         self._poll_status()
 
@@ -108,6 +122,20 @@ class ChatApp(ctk.CTk):
             text_color=TEXT_DIM,
         )
         self.status_label.pack(side="left")
+
+        # Mute toggle. Voice is the point of the app, so it reads as an on/off
+        # speaker rather than hiding in a settings menu.
+        self.speaker_button = ctk.CTkButton(
+            right,
+            text="🔊" if voice.enabled else "🔇",
+            width=32, height=32,
+            fg_color="transparent",
+            hover_color="#1e1e30",
+            font=ctk.CTkFont(size=15),
+            corner_radius=8,
+            command=self._toggle_speaker,
+        )
+        self.speaker_button.pack(side="left", padx=(10, 0))
 
     def _build_chat_area(self):
         # Separator line
@@ -186,13 +214,13 @@ class ChatApp(ctk.CTk):
             height=40,
             corner_radius=10,
         )
-        self.entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.entry.bind("<Return>", lambda e: self.send_message())
 
         self.send_button = ctk.CTkButton(
             inner,
             text="Send",
-            width=80, height=40,
+            width=70, height=40,
             fg_color=ACCENT,
             hover_color="#1d4ed8",
             text_color="white",
@@ -201,6 +229,19 @@ class ChatApp(ctk.CTk):
             command=self.send_message,
         )
         self.send_button.pack(side="right")
+
+        self.mic_button = ctk.CTkButton(
+            inner,
+            text="🎙",
+            width=44, height=40,
+            fg_color="#252540",
+            hover_color="#2d2d55",
+            text_color=TEXT_MAIN,
+            font=ctk.CTkFont(size=16),
+            corner_radius=10,
+            command=self.start_listening,
+        )
+        self.mic_button.pack(side="right", padx=(0, 8))
 
     # ── Ollama status ──────────────────────────────────────────────────────────
 
@@ -248,12 +289,30 @@ class ChatApp(ctk.CTk):
 
     def _on_ready(self):
         self._clear_chat()
-        self._add_bubble(
-            f"Hey! I'm {ASSISTANT_NAME} 👋  What can I help you with?",
-            is_user=False,
-        )
+        greeting = f"Hey! I'm {ASSISTANT_NAME}. What can I help you with?"
+        self._add_bubble(greeting, is_user=False)
         self._set_input_state("normal")
         self._refresh_model_list()
+        self.entry.focus()
+
+        # Re-arm anything that was still pending when the app last closed, and
+        # fire whatever was missed in the meantime.
+        reminders.start()
+
+        # Both of these are slow on first use — the Whisper weights take a few
+        # seconds to load and Get-StartApps takes a second or two. Doing them
+        # now means the first mic press and the first "open X" feel instant.
+        voice.preload_recognizer()
+        app_launcher.warm_cache()
+
+        voice.speak(greeting, ENGLISH)
+
+        if not voice.microphone_available():
+            self._add_bubble(
+                "I can't see a microphone, so the mic button won't do anything. "
+                "Typing works exactly the same.",
+                is_user=False, dim=True,
+            )
 
     def _on_ollama_missing(self):
         self._clear_chat()
@@ -275,14 +334,23 @@ class ChatApp(ctk.CTk):
         text = self.entry.get().strip()
         if not text or self.brain is None:
             return
-
         self.entry.delete(0, "end")
+        self._submit(text)
+
+    def _submit(self, text: str):
+        """Shared by typing and speaking — everything downstream is identical."""
         self._add_bubble(text, is_user=True)
 
-        # Fast-path: obvious commands don't need the LLM at all
+        # A new request cancels whatever is still being said, so the assistant
+        # doesn't keep talking over you after you've moved on.
+        voice.stop()
+
+        # Fast-path: obvious commands don't need the LLM at all. quick_match
+        # returns text already in the user's language.
         quick = tasks.quick_match(text)
         if quick:
             self._add_bubble(quick, is_user=False)
+            voice.speak(quick, detect(text))
             return
 
         self._set_input_state("disabled")
@@ -291,9 +359,9 @@ class ChatApp(ctk.CTk):
 
     def _get_reply(self, user_text: str):
         try:
-            reply_text, actions = self.brain.reply(user_text)
+            reply_text, actions, language = self.brain.reply(user_text)
         except Exception as e:
-            reply_text, actions = f"⚠️  Error talking to model: {e}", []
+            reply_text, actions, language = f"⚠️  Error talking to model: {e}", [], ENGLISH
 
         for action in actions:
             status = tasks.run(action)
@@ -303,9 +371,59 @@ class ChatApp(ctk.CTk):
         self.after(0, self._add_bubble, reply_text, False)
         self.after(0, lambda: self._set_input_state("normal"))
         self.after(0, lambda: self.entry.focus())
+        # Spoken off the worker thread — voice.speak only queues, it doesn't block.
+        voice.speak(reply_text, language)
 
-    def _on_reminder_fired(self, message: str):
+    def _on_reminder_fired(self, message: str, language: str):
+        # reminders.py has already chimed and spoken this; we only display it.
         self.after(0, self._add_bubble, message, False)
+
+    # ── Voice ──────────────────────────────────────────────────────────────────
+
+    def _toggle_speaker(self):
+        voice.enabled = not voice.enabled
+        self.speaker_button.configure(text="🔊" if voice.enabled else "🔇")
+        if not voice.enabled:
+            voice.stop()
+
+    def start_listening(self):
+        if self._listening or self.brain is None:
+            return
+        self._listening = True
+        # Don't record the assistant's own voice back into the mic.
+        voice.stop()
+        self.mic_button.configure(text="●", fg_color=RED)
+        self._set_input_state("disabled")
+        self.entry.configure(placeholder_text="Listening… speak now")
+        threading.Thread(target=self._listen_worker, daemon=True).start()
+
+    def _listen_worker(self):
+        audio = voice.listen()
+        if audio:
+            self.after(0, lambda: self.entry.configure(placeholder_text="Transcribing…"))
+            text, _detected = voice.transcribe(audio)
+        else:
+            text = ""
+        self.after(0, self._on_heard, text)
+
+    def _on_heard(self, text: str):
+        self._listening = False
+        self.mic_button.configure(text="🎙", fg_color="#252540")
+        self.entry.configure(placeholder_text="Message the assistant…")
+        self._set_input_state("normal")
+
+        if not text.strip():
+            self._add_bubble(
+                "I didn't catch that — try again a bit closer to the mic.",
+                is_user=False, dim=True,
+            )
+            return
+        self._submit(text.strip())
+
+    def _on_close(self):
+        voice.stop()
+        reminders.shutdown()
+        self.destroy()
 
     # ── Thinking indicator ─────────────────────────────────────────────────────
 

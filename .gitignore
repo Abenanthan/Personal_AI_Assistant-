@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Generated at runtime
+reminders.db
+.app_cache.json

@@ -1,8 +1,27 @@
+# Core
 customtkinter
 ollama
 requests
+
+# Reminders
 dateparser
 apscheduler
-plyer
+
+# Translation (Tamil script <-> English fallback path)
 deep-translator
-indic-transliteration
+
+# Voice out — edge-tts is the primary engine (neural, and the only source of a
+# Tamil voice on Windows, which ships en-US SAPI voices only). pyttsx3 is the
+# offline fallback.
+edge-tts
+pyttsx3
+
+# Voice in — faster-whisper does the transcription (multilingual, detects Tamil
+# automatically); SpeechRecognition + PyAudio just capture the mic.
+faster-whisper
+SpeechRecognition
+PyAudio
+
+# On Windows, PyAudio ships prebuilt wheels for CPython 3.13. If pip tries to
+# build from source instead, install it with:
+#   pip install pipwin && pipwin install pyaudio

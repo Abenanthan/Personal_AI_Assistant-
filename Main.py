@@ -1,6 +1,9 @@
 """
-Personal Assistant — Entry point (Phase A: UI + brain, text only, no voice yet)
+Personal Assistant — Entry point
 Run with: python main.py
+
+Needs Ollama running with a model pulled:
+    ollama pull gemma3:4b
 """
 
 from ui import ChatApp
