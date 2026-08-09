@@ -1,7 +1,11 @@
 # Core
 customtkinter
-ollama
 requests
+
+# Brains — Gemini is the default (free tier, far better Tamil), Ollama is the
+# offline fallback. Both are always installed; llm.py picks at runtime.
+google-genai
+ollama
 
 # Reminders
 dateparser

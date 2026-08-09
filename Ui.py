@@ -1,15 +1,13 @@
 """
 Personal Assistant — Desktop UI
-A polished CustomTkinter chat window with:
-  • Live Ollama online / offline status indicator
-  • Model picker (auto-populated from installed models)
-  • Chat bubbles with timestamps
-  • "Thinking…" indicator while the LLM is running
+
+A CustomTkinter chat window with:
   • Push-to-talk mic — speak in Tamil, Tanglish or English
-  • Spoken replies, with a toggle to mute them
+  • Spoken replies, with a mute toggle
+  • A live badge showing which brain answered (Gemini or the local model)
+  • Settings panel — brain, API key, voices with preview, personality
+  • Profile panel — everything it knows about you, fully editable
   • Audio reminders that fire even when the window is minimised
-  • LLM calls, speech recognition and TTS all on background threads —
-    the UI never freezes
 
 Threading rule for this file: anything touching a widget must go through
 self.after(...), because Tk is not thread-safe and the brain, the mic and the
@@ -22,54 +20,51 @@ import time
 import customtkinter as ctk
 
 import app_launcher
+import llm
+import panels
 import reminders
+import settings
 import tasks
 import voice
 from brain import Brain
-from config import ASSISTANT_NAME, OLLAMA_MODEL, SPEAK_REPLIES
-from ollama_utils import ensure_ollama_running, is_ollama_running, list_models
+from config import ASSISTANT_NAME
+from ollama_utils import ensure_ollama_running, is_ollama_running
+from theme import (
+    ACCENT, BG_DARK, BG_HEADER, BG_INPUT, BG_PANEL, BORDER, BUBBLE_BOT,
+    BUBBLE_USER, GREEN, HOVER, RED, TEXT_DIM, TEXT_MAIN, TEXT_TIME, YELLOW,
+)
 from translate_utils import ENGLISH, detect
 
-# ── Theme ──────────────────────────────────────────────────────────────────────
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-BG_DARK     = "#0f0f17"
-BG_PANEL    = "#16161f"
-BG_HEADER   = "#12121c"
-BG_INPUT    = "#1c1c28"
-BUBBLE_USER = "#2563eb"
-BUBBLE_BOT  = "#1e1e2e"
-ACCENT      = "#3b82f6"
-TEXT_MAIN   = "#e2e8f0"
-TEXT_DIM    = "#64748b"
-TEXT_TIME   = "#475569"
-GREEN       = "#22c55e"
-RED         = "#ef4444"
-YELLOW      = "#f59e0b"
+SEPARATOR = "#1e1e30"
 
 
 class ChatApp(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title(ASSISTANT_NAME)
-        self.geometry("540x720")
-        self.minsize(400, 540)
+        self.geometry("560x760")
+        self.minsize(430, 560)
         self.configure(fg_color=BG_DARK)
 
         self.brain = None
         self._thinking_widget = None
         self._listening = False
-        voice.enabled = SPEAK_REPLIES
+        self._settings_window = None
+        self._profile_window = None
+
+        voice.enabled = settings.get("speak_replies")
         reminders.on_fire = self._on_reminder_fired
 
         self._build_header()
+        self._build_toolbar()
         self._build_chat_area()
         self._build_input_bar()
 
-        # Disable input until Ollama is confirmed up
         self._set_input_state("disabled")
-        self._add_bubble("Starting up — checking Ollama…", is_user=False, dim=True)
+        self._add_bubble("Starting up…", is_user=False, dim=True)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         threading.Thread(target=self._startup, daemon=True).start()
@@ -82,17 +77,15 @@ class ChatApp(ctk.CTk):
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
 
-        # App name + avatar dot
         left = ctk.CTkFrame(header, fg_color="transparent")
         left.pack(side="left", padx=16, pady=0, fill="y")
 
-        avatar = ctk.CTkLabel(
+        ctk.CTkLabel(
             left, text="✦", width=32, height=32,
             fg_color=ACCENT, corner_radius=8,
             font=ctk.CTkFont(size=14, weight="bold"),
             text_color="white",
-        )
-        avatar.pack(side="left", padx=(0, 10))
+        ).pack(side="left", padx=(0, 10))
 
         name_block = ctk.CTkFrame(left, fg_color="transparent")
         name_block.pack(side="left")
@@ -101,88 +94,63 @@ class ChatApp(ctk.CTk):
             font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
             text_color=TEXT_MAIN,
         ).pack(anchor="w")
-        ctk.CTkLabel(
+        self.subtitle = ctk.CTkLabel(
             name_block, text="AI Assistant",
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_DIM,
-        ).pack(anchor="w")
+            font=ctk.CTkFont(size=11), text_color=TEXT_DIM,
+        )
+        self.subtitle.pack(anchor="w")
 
-        # Status indicator (right side)
         right = ctk.CTkFrame(header, fg_color="transparent")
         right.pack(side="right", padx=16, fill="y")
 
         self.status_dot = ctk.CTkLabel(
-            right, text="●", text_color=YELLOW,
-            font=ctk.CTkFont(size=13),
+            right, text="●", text_color=YELLOW, font=ctk.CTkFont(size=13),
         )
         self.status_dot.pack(side="left", padx=(0, 4))
         self.status_label = ctk.CTkLabel(
-            right, text="Checking",
-            font=ctk.CTkFont(size=12),
-            text_color=TEXT_DIM,
+            right, text="Checking", font=ctk.CTkFont(size=12), text_color=TEXT_DIM,
         )
         self.status_label.pack(side="left")
 
-        # Mute toggle. Voice is the point of the app, so it reads as an on/off
-        # speaker rather than hiding in a settings menu.
         self.speaker_button = ctk.CTkButton(
-            right,
-            text="🔊" if voice.enabled else "🔇",
+            right, text="🔊" if voice.enabled else "🔇",
             width=32, height=32,
-            fg_color="transparent",
-            hover_color="#1e1e30",
-            font=ctk.CTkFont(size=15),
-            corner_radius=8,
+            fg_color="transparent", hover_color=SEPARATOR,
+            font=ctk.CTkFont(size=15), corner_radius=8,
             command=self._toggle_speaker,
         )
         self.speaker_button.pack(side="left", padx=(10, 0))
 
+    def _build_toolbar(self):
+        ctk.CTkFrame(self, fg_color=SEPARATOR, height=1, corner_radius=0).pack(fill="x")
+
+        bar = ctk.CTkFrame(self, fg_color=BG_PANEL, corner_radius=0, height=42)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+
+        # Which brain actually answered. Worth surfacing: when Gemini falls back
+        # to the local model, Tamil quality drops noticeably, and without this
+        # the user would just think the assistant got worse for no reason.
+        self.backend_badge = ctk.CTkLabel(
+            bar, text="", font=ctk.CTkFont(size=11), text_color=TEXT_DIM,
+        )
+        self.backend_badge.pack(side="left", padx=(14, 0), pady=8)
+
+        for text, command in (
+            ("Profile", self.open_profile),
+            ("⚙ Settings", self.open_settings),
+        ):
+            ctk.CTkButton(
+                bar, text=text, width=78, height=28,
+                fg_color="transparent", hover_color=HOVER,
+                text_color=TEXT_MAIN, font=ctk.CTkFont(size=12),
+                corner_radius=6, border_width=1, border_color=BORDER,
+                command=command,
+            ).pack(side="right", padx=(6, 14 if text.startswith("⚙") else 0), pady=7)
+
     def _build_chat_area(self):
-        # Separator line
-        sep = ctk.CTkFrame(self, fg_color="#1e1e30", height=1, corner_radius=0)
-        sep.pack(fill="x")
+        ctk.CTkFrame(self, fg_color=SEPARATOR, height=1, corner_radius=0).pack(fill="x")
 
-        # Model picker bar
-        picker_bar = ctk.CTkFrame(self, fg_color=BG_PANEL, corner_radius=0, height=42)
-        picker_bar.pack(fill="x")
-        picker_bar.pack_propagate(False)
-
-        ctk.CTkLabel(
-            picker_bar, text="Model",
-            font=ctk.CTkFont(size=11),
-            text_color=TEXT_DIM,
-        ).pack(side="left", padx=(14, 6), pady=8)
-
-        self.model_var = ctk.StringVar(value=OLLAMA_MODEL)
-        self.model_picker = ctk.CTkOptionMenu(
-            picker_bar,
-            variable=self.model_var,
-            values=[OLLAMA_MODEL],
-            command=self._on_model_change,
-            width=190, height=28,
-            fg_color="#1a1a2e",
-            button_color="#252540",
-            button_hover_color="#2d2d55",
-            dropdown_fg_color="#1a1a2e",
-            text_color=TEXT_MAIN,
-            font=ctk.CTkFont(size=12),
-        )
-        self.model_picker.pack(side="left", padx=(0, 6), pady=7)
-
-        self.refresh_btn = ctk.CTkButton(
-            picker_bar, text="↻", width=28, height=28,
-            fg_color="#1a1a2e", hover_color="#252540",
-            text_color=TEXT_DIM,
-            font=ctk.CTkFont(size=14),
-            corner_radius=6,
-            command=self._refresh_model_list,
-        )
-        self.refresh_btn.pack(side="left", pady=7)
-
-        # Separator
-        ctk.CTkFrame(self, fg_color="#1e1e30", height=1, corner_radius=0).pack(fill="x")
-
-        # Scrollable chat area
         self.chat_frame = ctk.CTkScrollableFrame(
             self, fg_color=BG_DARK,
             scrollbar_button_color="#2a2a3e",
@@ -192,8 +160,7 @@ class ChatApp(ctk.CTk):
         self.chat_frame.columnconfigure(0, weight=1)
 
     def _build_input_bar(self):
-        # Separator
-        ctk.CTkFrame(self, fg_color="#1e1e30", height=1, corner_radius=0).pack(fill="x")
+        ctk.CTkFrame(self, fg_color=SEPARATOR, height=1, corner_radius=0).pack(fill="x")
 
         bar = ctk.CTkFrame(self, fg_color=BG_INPUT, corner_radius=0, height=64)
         bar.pack(fill="x", side="bottom")
@@ -206,48 +173,72 @@ class ChatApp(ctk.CTk):
             inner,
             placeholder_text="Message the assistant…",
             placeholder_text_color=TEXT_DIM,
-            fg_color="#1a1a2e",
-            border_color="#252540",
-            border_width=1,
-            text_color=TEXT_MAIN,
-            font=ctk.CTkFont(size=13),
-            height=40,
-            corner_radius=10,
+            fg_color="#1a1a2e", border_color=BORDER, border_width=1,
+            text_color=TEXT_MAIN, font=ctk.CTkFont(size=13),
+            height=40, corner_radius=10,
         )
         self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.entry.bind("<Return>", lambda e: self.send_message())
 
         self.send_button = ctk.CTkButton(
-            inner,
-            text="Send",
-            width=70, height=40,
-            fg_color=ACCENT,
-            hover_color="#1d4ed8",
-            text_color="white",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            corner_radius=10,
+            inner, text="Send", width=70, height=40,
+            fg_color=ACCENT, hover_color="#1d4ed8", text_color="white",
+            font=ctk.CTkFont(size=13, weight="bold"), corner_radius=10,
             command=self.send_message,
         )
         self.send_button.pack(side="right")
 
         self.mic_button = ctk.CTkButton(
-            inner,
-            text="🎙",
-            width=44, height=40,
-            fg_color="#252540",
-            hover_color="#2d2d55",
-            text_color=TEXT_MAIN,
-            font=ctk.CTkFont(size=16),
-            corner_radius=10,
+            inner, text="🎙", width=44, height=40,
+            fg_color="#252540", hover_color=HOVER, text_color=TEXT_MAIN,
+            font=ctk.CTkFont(size=16), corner_radius=10,
             command=self.start_listening,
         )
         self.mic_button.pack(side="right", padx=(0, 8))
 
+    # ── Panels ─────────────────────────────────────────────────────────────────
+
+    def open_settings(self):
+        if self._settings_window is not None and self._settings_window.winfo_exists():
+            self._settings_window.focus()
+            return
+        self._settings_window = panels.SettingsWindow(self, on_change=self._on_settings_changed)
+
+    def open_profile(self):
+        if self._profile_window is not None and self._profile_window.winfo_exists():
+            self._profile_window.focus()
+            return
+        self._profile_window = panels.ProfileWindow(self, on_change=self._refresh_backend_badge)
+
+    def _on_settings_changed(self):
+        # The persona and profile are read fresh on every turn, so nothing needs
+        # rebuilding — but the model may have changed, which invalidates history.
+        if self.brain and settings.get("ollama_model") != getattr(self, "_active_model", None):
+            self._active_model = settings.get("ollama_model")
+        self._refresh_backend_badge()
+
+    def _refresh_backend_badge(self):
+        planned = llm.available_backend()
+        actual = llm.last_backend() or planned
+        error = llm.last_error()
+
+        if actual == "gemini":
+            self.backend_badge.configure(text="Gemini", text_color=GREEN)
+        elif error:
+            # Wanted Gemini, got the local model — say why.
+            self.backend_badge.configure(text=f"Local  ·  {error}", text_color=YELLOW)
+        else:
+            self.backend_badge.configure(
+                text=f"Local  ·  {settings.get('ollama_model')}", text_color=TEXT_DIM
+            )
+
     # ── Ollama status ──────────────────────────────────────────────────────────
 
     def _poll_status(self):
-        online = is_ollama_running()
-        if online:
+        if llm.available_backend() == "gemini":
+            self.status_dot.configure(text_color=GREEN)
+            self.status_label.configure(text="Gemini")
+        elif is_ollama_running():
             self.status_dot.configure(text_color=GREEN)
             self.status_label.configure(text="Online")
         else:
@@ -255,57 +246,49 @@ class ChatApp(ctk.CTk):
             self.status_label.configure(text="Offline")
         self.after(5000, self._poll_status)
 
-    # ── Model picker ───────────────────────────────────────────────────────────
-
-    def _refresh_model_list(self):
-        models = list_models()
-        if not models:
-            models = [OLLAMA_MODEL]
-        self.model_picker.configure(values=models)
-        current = self.model_var.get()
-        if current not in models:
-            self.model_var.set(models[0])
-            if self.brain:
-                self.brain.set_model(models[0])
-
-    def _on_model_change(self, selected: str):
-        if self.brain:
-            self.brain.set_model(selected)
-            self._add_bubble(
-                f"Switched to {selected}. Conversation history cleared.",
-                is_user=False, dim=True,
-            )
-
     # ── Startup ────────────────────────────────────────────────────────────────
 
     def _startup(self):
+        # Ollama is the fallback even when Gemini is selected, so it's worth
+        # starting either way — but a missing Ollama is only fatal if there's
+        # no Gemini key to fall back on.
         ready = ensure_ollama_running()
-        if ready:
-            model = self.model_var.get()
-            self.brain = Brain(model=model)
+        if ready or settings.gemini_key():
+            self.brain = Brain()
+            self._active_model = settings.get("ollama_model")
             self.after(0, self._on_ready)
         else:
             self.after(0, self._on_ollama_missing)
 
     def _on_ready(self):
         self._clear_chat()
-        greeting = f"Hey! I'm {ASSISTANT_NAME}. What can I help you with?"
+        name = (settings.get("user_name") or "").strip()
+        greeting = (
+            f"Hey {name}! What's up?" if name
+            else f"Hey! I'm {ASSISTANT_NAME}. What can I help you with?"
+        )
         self._add_bubble(greeting, is_user=False)
         self._set_input_state("normal")
-        self._refresh_model_list()
         self.entry.focus()
+        self._refresh_backend_badge()
 
-        # Re-arm anything that was still pending when the app last closed, and
-        # fire whatever was missed in the meantime.
+        # Re-arm anything pending from last time, and fire what was missed.
         reminders.start()
 
-        # Both of these are slow on first use — the Whisper weights take a few
-        # seconds to load and Get-StartApps takes a second or two. Doing them
-        # now means the first mic press and the first "open X" feel instant.
+        # Both are slow on first use — Whisper weights take seconds to load and
+        # Get-StartApps takes a second or two. Doing them now means the first
+        # mic press and the first "open X" feel instant.
         voice.preload_recognizer()
         app_launcher.warm_cache()
 
         voice.speak(greeting, ENGLISH)
+
+        if not settings.gemini_key() and settings.get("backend") == "gemini":
+            self._add_bubble(
+                "Tip: add a free Gemini key in ⚙ Settings and my Tamil gets a lot "
+                "better. Until then I'm running on the local model.",
+                is_user=False, dim=True,
+            )
 
         if not voice.microphone_available():
             self._add_bubble(
@@ -317,12 +300,14 @@ class ChatApp(ctk.CTk):
     def _on_ollama_missing(self):
         self._clear_chat()
         self._add_bubble(
-            "⚠️  Can't reach Ollama.\n\n"
-            "1. Install it from https://ollama.com\n"
-            "2. Run:  ollama pull llama3.1\n"
-            "3. Restart this app.",
+            "⚠️  No brain available.\n\n"
+            "Either start Ollama (ollama pull gemma3:4b), or add a free Gemini "
+            "API key in ⚙ Settings.",
             is_user=False,
         )
+        # Settings must stay reachable — it's the only way to add the key that
+        # would fix this.
+        self._set_input_state("disabled")
 
     # ── Messaging ──────────────────────────────────────────────────────────────
 
@@ -341,12 +326,12 @@ class ChatApp(ctk.CTk):
         """Shared by typing and speaking — everything downstream is identical."""
         self._add_bubble(text, is_user=True)
 
-        # A new request cancels whatever is still being said, so the assistant
-        # doesn't keep talking over you after you've moved on.
+        # A new request cancels whatever is still being said, so it doesn't keep
+        # talking over you after you've moved on.
         voice.stop()
 
-        # Fast-path: obvious commands don't need the LLM at all. quick_match
-        # returns text already in the user's language.
+        # Fast-path: opening apps, reminders and memory commands never reach the
+        # LLM. quick_match returns text already in the user's language.
         quick = tasks.quick_match(text)
         if quick:
             self._add_bubble(quick, is_user=False)
@@ -361,7 +346,7 @@ class ChatApp(ctk.CTk):
         try:
             reply_text, actions, language = self.brain.reply(user_text)
         except Exception as e:
-            reply_text, actions, language = f"⚠️  Error talking to model: {e}", [], ENGLISH
+            reply_text, actions, language = f"⚠️  Couldn't reach any model: {e}", [], ENGLISH
 
         for action in actions:
             status = tasks.run(action)
@@ -369,9 +354,10 @@ class ChatApp(ctk.CTk):
 
         self.after(0, self._hide_thinking)
         self.after(0, self._add_bubble, reply_text, False)
+        self.after(0, self._refresh_backend_badge)
         self.after(0, lambda: self._set_input_state("normal"))
         self.after(0, lambda: self.entry.focus())
-        # Spoken off the worker thread — voice.speak only queues, it doesn't block.
+        # Spoken from the worker thread — voice.speak only queues, never blocks.
         voice.speak(reply_text, language)
 
     def _on_reminder_fired(self, message: str, language: str):
@@ -382,6 +368,7 @@ class ChatApp(ctk.CTk):
 
     def _toggle_speaker(self):
         voice.enabled = not voice.enabled
+        settings.set("speak_replies", voice.enabled)
         self.speaker_button.configure(text="🔊" if voice.enabled else "🔇")
         if not voice.enabled:
             voice.stop()
@@ -390,8 +377,7 @@ class ChatApp(ctk.CTk):
         if self._listening or self.brain is None:
             return
         self._listening = True
-        # Don't record the assistant's own voice back into the mic.
-        voice.stop()
+        voice.stop()  # don't record the assistant's own voice back in
         self.mic_button.configure(text="●", fg_color=RED)
         self._set_input_state("disabled")
         self.entry.configure(placeholder_text="Listening… speak now")
@@ -429,9 +415,7 @@ class ChatApp(ctk.CTk):
 
     def _show_thinking(self):
         self._remove_thinking()
-        frame = ctk.CTkFrame(
-            self.chat_frame, fg_color="transparent", corner_radius=0,
-        )
+        frame = ctk.CTkFrame(self.chat_frame, fg_color="transparent", corner_radius=0)
         frame.pack(fill="x", padx=14, pady=(2, 6), anchor="w")
 
         self._thinking_dot_labels = []
@@ -439,14 +423,12 @@ class ChatApp(ctk.CTk):
         dots_row.pack(anchor="w")
 
         for _ in range(3):
-            lbl = ctk.CTkLabel(
-                dots_row, text="●",
-                font=ctk.CTkFont(size=11),
-                text_color=TEXT_DIM,
-                padx=5, pady=8,
+            label = ctk.CTkLabel(
+                dots_row, text="●", font=ctk.CTkFont(size=11),
+                text_color=TEXT_DIM, padx=5, pady=8,
             )
-            lbl.pack(side="left")
-            self._thinking_dot_labels.append(lbl)
+            label.pack(side="left")
+            self._thinking_dot_labels.append(label)
 
         self._thinking_widget = frame
         self._animate_thinking(0)
@@ -456,8 +438,8 @@ class ChatApp(ctk.CTk):
         if self._thinking_widget is None:
             return
         try:
-            for i, lbl in enumerate(self._thinking_dot_labels):
-                lbl.configure(text_color=ACCENT if i == step % 3 else TEXT_DIM)
+            for i, label in enumerate(self._thinking_dot_labels):
+                label.configure(text_color=ACCENT if i == step % 3 else TEXT_DIM)
             self.after(400, self._animate_thinking, step + 1)
         except Exception:
             pass
@@ -476,41 +458,33 @@ class ChatApp(ctk.CTk):
     # ── Chat bubbles ───────────────────────────────────────────────────────────
 
     def _clear_chat(self):
-        for w in self.chat_frame.winfo_children():
-            w.destroy()
+        for widget in self.chat_frame.winfo_children():
+            widget.destroy()
 
     def _add_bubble(self, text: str, is_user: bool, dim: bool = False):
         is_user_bool = bool(is_user)   # guard against tkinter passing tk.Event
         anchor = "e" if is_user_bool else "w"
-        bg     = BUBBLE_USER if is_user_bool else BUBBLE_BOT
-        fg     = "white" if is_user_bool else (TEXT_DIM if dim else TEXT_MAIN)
-        pad_x  = (80, 14) if is_user_bool else (14, 80)
+        bg = BUBBLE_USER if is_user_bool else BUBBLE_BOT
+        fg = "white" if is_user_bool else (TEXT_DIM if dim else TEXT_MAIN)
+        pad_x = (80, 14) if is_user_bool else (14, 80)
 
         outer = ctk.CTkFrame(self.chat_frame, fg_color="transparent")
         outer.pack(fill="x", padx=0, pady=(2, 0))
 
-        bubble = ctk.CTkLabel(
-            outer,
-            text=text,
-            fg_color=bg,
-            corner_radius=16,
-            justify="left",
-            wraplength=340,
-            padx=14,
-            pady=10,
-            text_color=fg,
-            font=ctk.CTkFont(family="Segoe UI", size=13),
-        )
-        bubble.pack(anchor=anchor, padx=pad_x)
-
-        # Timestamp
-        ts = time.strftime("%H:%M")
         ctk.CTkLabel(
-            outer,
-            text=ts,
-            font=ctk.CTkFont(size=10),
-            text_color=TEXT_TIME,
-        ).pack(anchor=anchor, padx=(18 if not is_user_bool else 0, 0 if not is_user_bool else 18), pady=(1, 6))
+            outer, text=text, fg_color=bg, corner_radius=16,
+            justify="left", wraplength=340, padx=14, pady=10,
+            text_color=fg, font=ctk.CTkFont(family="Segoe UI", size=13),
+        ).pack(anchor=anchor, padx=pad_x)
+
+        ctk.CTkLabel(
+            outer, text=time.strftime("%H:%M"),
+            font=ctk.CTkFont(size=10), text_color=TEXT_TIME,
+        ).pack(
+            anchor=anchor,
+            padx=(18 if not is_user_bool else 0, 0 if not is_user_bool else 18),
+            pady=(1, 6),
+        )
 
         self.chat_frame._parent_canvas.yview_moveto(1.0)
 

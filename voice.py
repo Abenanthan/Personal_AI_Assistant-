@@ -39,14 +39,11 @@ import re
 import tempfile
 import threading
 
+import settings
 from config import (
     MIC_PAUSE_THRESHOLD,
     MIC_PHRASE_LIMIT,
     MIC_TIMEOUT,
-    VOICE_ENGLISH,
-    VOICE_RATE,
-    VOICE_TAMIL,
-    VOICE_TANGLISH,
     WHISPER_COMPUTE,
     WHISPER_DEVICE,
     WHISPER_MODEL,
@@ -59,11 +56,17 @@ _EMOJI = re.compile(
     "[\U0001f300-\U0001faff\U00002600-\U000027bf\U0001f1e6-\U0001f1ff️←-⇿]"
 )
 
-_VOICE_FOR_LANGUAGE = {
-    TAMIL: VOICE_TAMIL,
-    TANGLISH: VOICE_TANGLISH,
-    ENGLISH: VOICE_ENGLISH,
-}
+def _voice_for(language: str) -> str:
+    """Read live from settings, not captured at import — the user can change
+    voices from the Settings panel and the very next reply should use the new
+    one, without a restart.
+
+    Tanglish uses the English voice: it's mostly English phonemes with Tamil
+    words mixed in, and a Tamil voice mangles the English parts.
+    """
+    if language == TAMIL:
+        return settings.get("voice_tamil")
+    return settings.get("voice_english")
 
 
 # ── Speech out ─────────────────────────────────────────────────────────────────
@@ -89,7 +92,24 @@ def speak(text: str, language: str = ENGLISH):
     if not enabled or not text or not text.strip():
         return
     _ensure_worker()
-    _speak_queue.put((_speakable(text), language))
+    _speak_queue.put((_speakable(text), language, None))
+
+
+def preview(voice_name: str, language: str = ENGLISH, text: str = None):
+    """Speaks a sample in a specific voice, for the Settings panel.
+
+    Deliberately ignores the mute toggle — you press Preview precisely because
+    you want to hear something, and being silently ignored because the speaker
+    is muted would read as a bug.
+    """
+    if text is None:
+        text = (
+            "வணக்கம்! இது என் குரல். உங்களுக்கு பிடிச்சிருக்கா?"
+            if language == TAMIL
+            else "Hey! This is what I sound like. What do you think?"
+        )
+    _ensure_worker()
+    _speak_queue.put((_speakable(text), language, voice_name))
 
 
 def stop():
@@ -105,9 +125,9 @@ def stop():
 
 def _speech_worker():
     while True:
-        text, language = _speak_queue.get()
+        text, language, voice_override = _speak_queue.get()
         try:
-            if not _speak_edge(text, language):
+            if not _speak_edge(text, language, voice_override):
                 _speak_sapi(text, language)
         except Exception:
             # Voice is a nicety; it must never take the app down.
@@ -132,21 +152,26 @@ def _speakable(text: str) -> str:
     return " ".join(text.split())
 
 
-def _speak_edge(text: str, language: str) -> bool:
-    """Neural TTS via edge-tts. Returns True if it actually spoke."""
+def _speak_edge(text: str, language: str, voice: str = None) -> bool:
+    """Neural TTS via edge-tts. Returns True if it actually spoke.
+
+    voice overrides the configured one — used by the Settings panel's Preview
+    button so you can hear a voice before committing to it.
+    """
     try:
         import edge_tts
     except ImportError:
         return False
 
-    voice = _VOICE_FOR_LANGUAGE.get(language, VOICE_ENGLISH)
+    voice = voice or _voice_for(language)
+    rate = settings.get("voice_rate")
     path = None
     try:
         fd, path = tempfile.mkstemp(suffix=".mp3", prefix="ace_tts_")
         os.close(fd)
 
         async def synth():
-            communicate = edge_tts.Communicate(text, voice, rate=VOICE_RATE)
+            communicate = edge_tts.Communicate(text, voice, rate=rate)
             await communicate.save(path)
 
         asyncio.run(synth())
@@ -366,9 +391,9 @@ if __name__ == "__main__":
         pass
 
     print("Mic available:", microphone_available())
-    print("Speaking English…")
+    print(f"English voice: {settings.get('voice_english')}")
+    print(f"Tamil voice  : {settings.get('voice_tamil')}")
     speak("Hey, I'm Ace. Voice is working.", ENGLISH)
-    print("Speaking Tamil…")
     speak("வணக்கம், நான் ஏஸ். நான் உங்களுக்கு உதவ தயாராக இருக்கிறேன்.", TAMIL)
     _speak_queue.join()
 

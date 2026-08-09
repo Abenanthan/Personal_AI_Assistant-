@@ -24,6 +24,7 @@ import sys
 import webbrowser
 
 import app_launcher
+import profile
 import reminders
 from translate_utils import TAMIL, detect, to_english, to_tamil
 
@@ -115,9 +116,15 @@ def quick_match(text: str):
     # translated for matching. The reply is localized back before returning.
     working = to_english(text) if language == TAMIL else text
 
+    # Reminders first: "remember to call mum at 5" is a reminder, not a fact,
+    # and both modules would otherwise claim it.
     reminder_result = reminders.try_parse_reminder(text)
     if reminder_result:
         return reminder_result
+
+    memory_result = profile.try_parse_command(working)
+    if memory_result:
+        return _localize(memory_result, language)
 
     target = _open_target(working)
     if target:

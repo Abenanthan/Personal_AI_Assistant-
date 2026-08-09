@@ -3,6 +3,10 @@ __pycache__/
 venv/
 .venv/
 
-# Generated at runtime
+# Generated at runtime.
+# settings.json holds your Gemini API key in plain text — never commit it.
+settings.json
+profile.json
 reminders.db
 .app_cache.json
+*.tmp
